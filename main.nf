@@ -58,6 +58,7 @@ if (!params.containsKey('normal_panel_idx'))           params.normal_panel_idx =
 if (!params.containsKey('downsample'))                 params.downsample = 99999
 if (!params.containsKey('max_mismatch_baseq_sum'))     params.max_mismatch_baseq_sum = 100
 if (!params.containsKey('force_calling'))              params.force_calling = false
+if (!params.containsKey('force_alleles'))              params.force_alleles = false
 if (!params.containsKey('exclude_chimeric'))           params.exclude_chimeric = false
 
 //for merging vcfs 
@@ -461,6 +462,13 @@ process MUTECT1 {
         extra_args="$extra_args --force_output"
     fi
 
+    # Report all three alternate alleles rather than only MuTect's best-scoring
+    # one, so a forced site is reported for the allele that was asked for instead
+    # of whichever alt happens to win the LOD comparison at that position.
+    if [ "!{params.force_alleles}" == "true" ]; then
+        extra_args="$extra_args --force_alleles"
+    fi
+
     if [ "!{params.exclude_chimeric}" == "true" ]; then
         extra_args="$extra_args --exclude_chimeric_reads"
     fi
@@ -530,6 +538,7 @@ process GATHER_AND_FILTER {
     path "${pairName}.MuTect1.call_stats.txt",         emit: call_stats
     path "${pairName}.PASS+TiNrisk.call_stats.txt",    emit: tin_call_stats
     path "${pairName}.MuTect1.vcf",                    emit: vcf
+    path "${pairName}.MuTect1.all.vcf",                emit: all_vcf
     path "${pairName}.MuTect1.PASS.vcf",               emit: pass_vcf_getzlab
     path "${pairName}.mutectv1.final.vcf",             emit: final_vcf_neodisc
     path "${pairName}.MuTect1.log",                    emit: shard_logs
@@ -567,6 +576,25 @@ with open(vcf_file_in) as f_in, open(vcf_file_out, 'w') as f_out:
             f_out.write('##tumor_sample=!{tumorSampleName}\\n')
         f_out.write(line)
 PYCODE
+
+    # Every record, coordinate-sorted, with no PASS/REJECT filtering. Force-called
+    # sites are always REJECT (they did not clear the detection threshold -- that is
+    # the point of forcing them), so this is the only VCF where they survive.
+    cat \
+        <(sed -n '/^#/p' !{pairName}.MuTect1.vcf) \
+        <(
+            awk -F '\t' \
+                '!/^#/ && $1 ~ /[0-9]+/' \
+                !{pairName}.MuTect1.vcf \
+                | sort -k1,1n -k2,2n
+        ) \
+        <(
+            awk -F '\t' \
+                '!/^#/ && $1 !~ /[0-9]+/' \
+                !{pairName}.MuTect1.vcf \
+                | sort -k1,1 -k2,2n
+        ) \
+        > !{pairName}.MuTect1.all.vcf
 
     cat \
         <(sed -n '/^#/p' !{pairName}.MuTect1.vcf) \
@@ -612,6 +640,7 @@ PYCODE
 
     test -s !{pairName}.MuTect1.call_stats.txt
     test -s !{pairName}.MuTect1.vcf
+    test -s !{pairName}.MuTect1.all.vcf
     test -s !{pairName}.MuTect1.PASS.vcf
     test -s !{pairName}.mutectv1.final.vcf
     test -s !{pairName}.MuTect1.log
@@ -768,6 +797,16 @@ workflow {
     ref_fasta = file(params.ref_fasta, checkIfExists: true)
     ref_fai   = file(params.ref_fai,   checkIfExists: true)
     ref_dict  = file(params.ref_dict,  checkIfExists: true)
+
+    // force_calling turns on --force_output, which writes a call_stats row for every
+    // site in -L. Without a force-calling interval list to narrow -L, that is the whole
+    // target list -- or the whole genome when target_list is unset as well.
+    if (params.force_calling.toString() == 'true' && !params.force_calling_intervals) {
+        error "force_calling is on but force_calling_intervals is not set. MuTect1 would run " +
+              "--force_output across the entire target list (or the whole genome if target_list " +
+              "is unset too), writing a call_stats row for every base. Supply the force-calling " +
+              "interval list, or set force_calling = false."
+    }
 
     // force_calling_intervals only replaces target_list when force calling is explicitly
     // enabled; otherwise use target_list (or neither for genome-wide)
