@@ -7,6 +7,7 @@
   "ref_fai": "$.dataset.params.ref_fai",
   "ref_dict": "$.dataset.params.ref_dict",
   "scatter_count": "$.dataset.params.scatter_count",
+  "stream_bams": "$.dataset.params.stream_bams",
   "target_list": "$.dataset.params.target_list",
   "contest_target_intervals": "s3://btc-refdata/Mutect1/broad_custom_exome_v1.Homo_sapiens_assembly38.targets.interval_list",
   "snp6_bed": "s3://btc-refdata/Mutect1/snp6.na35.remap.hg38.subset_fixed.interval_list",
