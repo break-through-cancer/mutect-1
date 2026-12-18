@@ -74,6 +74,92 @@ if (!params.containsKey('make_force_calling_intervals'))  params.make_force_call
 def NO_FILE = []
 
 // ---------------------------------------------------------------------------
+// STREAMING BAMs FROM S3 (optional; off by default)
+// ---------------------------------------------------------------------------
+// With stream_bams=true the tumor/normal BAMs are NOT staged into every task. They are
+// passed as plain s3:// strings, and each MUTECT1 shard reads only its own intervals with
+// `samtools view -L` (the .bai + the byte ranges for those regions), writing a small local
+// BAM for MuTect1 to use. SPLIT_INTERVALS reads only the BAM header. CONTEST still stages
+// the full BAMs (it runs once per pair, not once per shard).
+//
+// samtools/pysam cannot use Batch task roles by themselves, so the helpers below fetch
+// the task's temporary credentials from the ECS endpoint and export them as env vars.
+// Tracing (set -x) is switched off while credentials are handled so they never reach
+// the task log. Credentials last about 6 h and are fetched fresh at the start of each
+// task, and the S3 reads happen at the start, so expiry does not matter in practice.
+if (!params.containsKey('stream_bams'))        params.stream_bams = false
+if (!params.containsKey('stream_aws_region'))  params.stream_aws_region = 'us-east-1'
+
+def streamHelpersSh() {
+    return '''
+export AWS_DEFAULT_REGION="''' + params.stream_aws_region + '''"
+
+# Plain HTTP GET of http://HOST:PORT/PATH with curl, wget, or bash's own /dev/tcp,
+# so it works in images that have none of the usual tools.
+stream_http_get() {
+    if command -v curl >/dev/null 2>&1; then
+        curl -sS --max-time 10 "http://$1:$2$3"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -qO- -T 10 "http://$1:$2$3"
+    else
+        exec 3<>"/dev/tcp/$1/$2" || return 1
+        printf "GET %s HTTP/1.0\\r\\nHost: %s\\r\\nConnection: close\\r\\n\\r\\n" "$3" "$1" >&3
+        awk 'b {print} /^\\r?$/ {b=1}' <&3
+        exec 3<&-
+    fi
+}
+
+stream_json_field() {
+    sed -n "s/.*\\"$1\\" *: *\\"\\([^\\"]*\\)\\".*/\\1/p" | head -n 1
+}
+
+# Runs with tracing off (see stream_creds).
+_stream_creds_inner() {
+    if [ -n "${AWS_ACCESS_KEY_ID:-}" ] && [ -n "${AWS_SECRET_ACCESS_KEY:-}" ]; then
+        echo "stream: using AWS credentials already in the environment"
+        return 0
+    fi
+    if [ -z "${AWS_CONTAINER_CREDENTIALS_RELATIVE_URI:-}" ]; then
+        echo "ERROR: stream_bams needs an ECS task role (AWS_CONTAINER_CREDENTIALS_RELATIVE_URI is not set)" >&2
+        return 1
+    fi
+    local creds
+    creds=$(stream_http_get 169.254.170.2 80 "${AWS_CONTAINER_CREDENTIALS_RELATIVE_URI}") || {
+        echo "ERROR: could not reach the ECS credentials endpoint" >&2; return 1; }
+    export AWS_ACCESS_KEY_ID=$(echo "$creds" | stream_json_field AccessKeyId)
+    export AWS_SECRET_ACCESS_KEY=$(echo "$creds" | stream_json_field SecretAccessKey)
+    export AWS_SESSION_TOKEN=$(echo "$creds" | stream_json_field Token)
+    if [ -z "$AWS_ACCESS_KEY_ID" ] || [ -z "$AWS_SECRET_ACCESS_KEY" ]; then
+        echo "ERROR: the credentials response had no keys" >&2; return 1
+    fi
+    echo "stream: task-role credentials obtained, expire $(echo "$creds" | stream_json_field Expiration)"
+}
+
+stream_creds() {
+    local had_x=0 rc=0
+    case $- in *x*) had_x=1;; esac
+    set +x
+    _stream_creds_inner || rc=$?
+    if [ "$had_x" -eq 1 ]; then set -x; fi
+    return $rc
+}
+
+# stream_extract BAM_URI BAI_URI BED OUT.bam : read only the BED regions from S3.
+stream_extract() {
+    local uri="$1" idx="$2" bed="$3" out="$4" src
+    if [ "$idx" = "${uri}.bai" ]; then src="$uri"; else src="${uri}##idx##${idx}"; fi
+    if ! samtools view -@ "${STREAM_THREADS:-2}" -b -O bam,level=1 -M -L "$bed" -o "$out" "$src"; then
+        echo "ERROR: samtools could not read $uri from S3 (needs an htslib built with libcurl/S3 support, the .bai next to the BAM, and read access)" >&2
+        return 1
+    fi
+    samtools index -@ "${STREAM_THREADS:-2}" "$out"
+    samtools quickcheck -v "$out"
+    echo "stream: $(basename "$out") $(ls -lh "$out" | awk '{print $5}') from $uri"
+}
+'''
+}
+
+// ---------------------------------------------------------------------------
 // PROCESSES
 // ---------------------------------------------------------------------------
 
@@ -279,9 +365,11 @@ process SPLIT_INTERVALS {
     maxRetries 4
 
     input:
-    tuple val(pairName), path(t_bam), path(t_bai)
+    // t_bam_uri/t_bai_uri are '' unless stream_bams is on; then t_bam/t_bai are [] (nothing staged)
+    tuple val(pairName), val(t_bam_uri), val(t_bai_uri), path(t_bam), path(t_bai)
     val ref
     path target_list
+    val stream_sh      // bash helper text from streamHelpersSh(); '' unless stream_bams is on
 
     output:
     tuple val(pairName), path('picard/*.interval_list'), emit: interval_files
@@ -289,6 +377,18 @@ process SPLIT_INTERVALS {
     shell:
     '''
     set -euxo pipefail
+
+    # split_intervals.py only reads the BAM header (contig names/lengths), so with
+    # stream_bams it opens the s3:// URI directly and no BAM is staged.
+    if [ -n "!{t_bam_uri}" ]; then
+        !{stream_sh}
+        stream_creds
+        BAM_ARG="!{t_bam_uri}"
+        BAI_ARG="!{t_bai_uri}"
+    else
+        BAM_ARG="!{t_bam}"
+        BAI_ARG="!{t_bai}"
+    fi
 
     # Hardcoded for Ensembl/numeric style interval lists (Twist_HCEP_V1)
 
@@ -301,8 +401,8 @@ process SPLIT_INTERVALS {
     fi
 
     python3 /app/split_intervals.py \
-        -bam !{t_bam} \
-        -bai !{t_bai} \
+        -bam "$BAM_ARG" \
+        -bai "$BAI_ARG" \
         -interval_type picard \
         -N !{params.scatter_count} \
         -padding !{params.padding_bp} \
@@ -327,10 +427,15 @@ process MUTECT1 {
     maxRetries 3
 
     input:
-    tuple val(pairName), path(intervals), val(fracContam), path(t_bam), path(t_bai)
+    // t_bam_uri/t_bai_uri (and the normal_*_uri below) are '' unless stream_bams is on;
+    // then the matching path inputs are [] and nothing is staged.
+    tuple val(pairName), path(intervals), val(fracContam), val(t_bam_uri), val(t_bai_uri), path(t_bam), path(t_bai)
 
     path normal_bam
     path normal_bai
+    val normal_bam_uri
+    val normal_bai_uri
+    val stream_sh      // bash helper text from streamHelpersSh(); '' unless stream_bams is on
 
     path ref_fasta
     path ref_fai
@@ -359,15 +464,33 @@ process MUTECT1 {
     '''
     set -euxo pipefail
 
-    if [ ! -f !{t_bam}.bai ]; then
-        ln -s !{t_bai} !{t_bam}.bai
+    if [ -n "!{t_bam_uri}" ]; then
+        # stream_bams: read only this shard's (padded) intervals from S3 into small local
+        # BAMs. The shard interval list is a picard interval_list (1-based, inclusive);
+        # BED is 0-based, half-open.
+        !{stream_sh}
+        stream_creds
+        export STREAM_THREADS=!{task.cpus}
+        samtools --version | head -n 1
+        awk 'BEGIN{OFS="\t"} !/^@/ && NF>=3 {print $1, $2-1, $3}' !{intervals} > shard.bed
+        test -s shard.bed
+        stream_extract "!{t_bam_uri}"      "!{t_bai_uri}"      shard.bed tumor.shard.bam
+        stream_extract "!{normal_bam_uri}" "!{normal_bai_uri}" shard.bed normal.shard.bam
+        T_BAM=tumor.shard.bam
+        N_BAM=normal.shard.bam
+    else
+        if [ ! -f !{t_bam}.bai ]; then
+            ln -s !{t_bai} !{t_bam}.bai
+        fi
+
+        if [ ! -f !{normal_bam}.bai ]; then
+            ln -s !{normal_bai} !{normal_bam}.bai
+        fi
+        T_BAM=!{t_bam}
+        N_BAM=!{normal_bam}
     fi
 
-    if [ ! -f !{normal_bam}.bai ]; then
-        ln -s !{normal_bai} !{normal_bam}.bai
-    fi
-
-    tumor_sample=$(samtools view -H !{t_bam} \
+    tumor_sample=$(samtools view -H "$T_BAM" \
         | awk -F'\t' '/^@RG/ {
             for (i=1; i<=NF; i++) {
                 if ($i ~ /^SM:/) {
@@ -378,7 +501,7 @@ process MUTECT1 {
         }' \
         | sort -u)
 
-    normal_sample=$(samtools view -H !{normal_bam} \
+    normal_sample=$(samtools view -H "$N_BAM" \
         | awk -F'\t' '/^@RG/ {
             for (i=1; i<=NF; i++) {
                 if ($i ~ /^SM:/) {
@@ -480,8 +603,8 @@ process MUTECT1 {
         -jar /app/mutect.jar \
         --analysis_type MuTect \
         --tumor_sample_name "$tumor_sample" \
-        -I:tumor !{t_bam} \
-        -I:normal !{normal_bam} \
+        -I:tumor "$T_BAM" \
+        -I:normal "$N_BAM" \
         --normal_sample_name "$normal_sample" \
         --reference_sequence !{ref_fasta} \
         --fraction_contamination !{fracContam} \
@@ -946,6 +1069,36 @@ workflow {
     runs_ch = raw_runs_ch
 
     // -----------------------------------------------------------------------
+    // stream_bams: pass the BAMs to SPLIT_INTERVALS / MUTECT1 as s3:// strings
+    // (not paths), so nothing is staged. runs_ch (real files) still feeds CONTEST.
+    // -----------------------------------------------------------------------
+    stream_bams = params.stream_bams.toString() == 'true'
+    // process scripts cannot call script-level functions, so the bash helpers are passed in as a value
+    stream_sh = stream_bams ? streamHelpersSh() : ''
+
+    runs_uri_ch = Channel.empty()
+    normal_uri  = ''
+    normal_idx_uri = ''
+    if (stream_bams) {
+        def uris = params.mutect1_runs.collect { it.tumor_reads.toString() } +
+                   params.mutect1_runs.collect { it.tumor_reads_index.toString() } +
+                   [shared_normal_paths[0].toString(), shared_normal_index_paths[0].toString()]
+        uris.each { u ->
+            if (!u.startsWith('s3://'))
+                error "stream_bams needs s3:// BAM/index paths, got: ${u}"
+        }
+        runs_uri_ch =
+            Channel
+                .fromList(params.mutect1_runs)
+                .map { run ->
+                    tuple(run.output_prefix, run.tumor_reads.toString(), run.tumor_reads_index.toString())
+                }
+        normal_uri     = shared_normal_paths[0].toString()
+        normal_idx_uri = shared_normal_index_paths[0].toString()
+        log.info "stream_bams=true: SPLIT_INTERVALS and MUTECT1 will read the BAMs from S3 by region (CONTEST still stages them)"
+    }
+
+    // -----------------------------------------------------------------------
     // ContEst
     // -----------------------------------------------------------------------
 
@@ -1021,10 +1174,16 @@ workflow {
     // Scatter
     // -----------------------------------------------------------------------
 
+    split_in_ch =
+        stream_bams
+            ? runs_uri_ch.map { name, uri, idx -> tuple(name, uri, idx, [], []) }
+            : runs_ch.map     { name, bam, bai -> tuple(name, '', '', bam, bai) }
+
     SPLIT_INTERVALS(
-        runs_ch,
+        split_in_ch,
         params.ref,
-        target_list
+        target_list,
+        stream_sh
     )
 
     shards_per_pair =
@@ -1037,27 +1196,50 @@ workflow {
     // Join intervals with tumor + contamination data
     // -----------------------------------------------------------------------
 
-    mutect1_inputs =
-        shards_per_pair
-            .combine(
-                runs_with_frac,
-                by: 0
-            )
-            .map {
-                pairName,
-                intervalFile,
-                t_bam,
-                t_bai,
-                fracContam ->
+    if (stream_bams) {
+        uris_with_frac = runs_uri_ch.join(frac_ch)
 
-                tuple(
+        mutect1_inputs =
+            shards_per_pair
+                .combine(
+                    uris_with_frac,
+                    by: 0
+                )
+                .map {
                     pairName,
                     intervalFile,
-                    fracContam,
-                    t_bam,
-                    t_bai
+                    t_uri,
+                    t_idx_uri,
+                    fracContam ->
+
+                    // path inputs are [] so nothing is staged
+                    tuple(pairName, intervalFile, fracContam, t_uri, t_idx_uri, [], [])
+                }
+    } else {
+        mutect1_inputs =
+            shards_per_pair
+                .combine(
+                    runs_with_frac,
+                    by: 0
                 )
-            }
+                .map {
+                    pairName,
+                    intervalFile,
+                    t_bam,
+                    t_bai,
+                    fracContam ->
+
+                    tuple(
+                        pairName,
+                        intervalFile,
+                        fracContam,
+                        '',
+                        '',
+                        t_bam,
+                        t_bai
+                    )
+                }
+    }
 
     // -----------------------------------------------------------------------
     // MuTect1
@@ -1066,8 +1248,11 @@ workflow {
     MUTECT1(
         mutect1_inputs,
 
-        normal_bam,
-        normal_bai,
+        stream_bams ? NO_FILE : normal_bam,
+        stream_bams ? NO_FILE : normal_bai,
+        normal_uri,
+        normal_idx_uri,
+        stream_sh,
 
         ref_fasta,
         ref_fai,

@@ -47,6 +47,12 @@
         "default": 200,
         "minimum": 1
       },
+      "stream_bams": {
+        "title": "Stream BAMs from S3 (experimental)",
+        "description": "If checked, MuTect1 shards read only their own intervals from the tumor and normal BAMs in S3 instead of every shard downloading the whole BAM. Needs s3:// BAM inputs and a samtools in the MuTect1 image that can read S3. ContEst still stages the full BAMs.",
+        "type": "boolean",
+        "default": false
+      },
       "padding_bp": {
         "title": "Interval padding (bp)",
         "description": "Number of base pairs to pad each interval shard on both sides. Padding prevents edge artifacts when scatter-gathering. NeoDisc default: 100bp.",
